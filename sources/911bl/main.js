@@ -37,6 +37,47 @@ const IMAGE_TRANSFORM = {
 
 const ENCRYPTED_IMAGE_PATH = /\/(?:xiao|upload|upload_01|uploads|hc237|upload-images)\//i;
 const PROMO_TEXT = /(?:最新吃瓜地址|永久回家地址|永久网站地址|回家邮箱|911爆料官方app)/i;
+const AD_TITLE = /(?:广告|推广|赞助|商务合作|新葡京|威尼斯人|澳门博彩|棋牌|彩票|娱乐城|首存|注册送|充值优惠|最新地址|永久地址|回家地址|备用网址|官方app|官方直营|app直播|章鱼导航|官方QQ群|AI换脸|立即下载)/i;
+const AD_CARD_CLASS = /(?:post-list-ad|post-card-ads|ad-item|ad-slot|advert|promotion|promo(?:tion)?[-_]?|pgx-card|sponsor)/i;
+const AD_MARKER_SELECTOR = [
+  '.post-card-ads',
+  '.ad-item',
+  '.post-list-ad',
+  '.pgx-card',
+  '[data-ad-id]',
+  '[data-ad-slot-key]',
+  '[data-creative-id]',
+  'a[rel~="sponsored"]'
+].join(',');
+
+// Fallback only when the visible top navigation cannot be parsed. Keep this in the same order
+// as the site's primary navbar; dynamically parsed links always take precedence.
+const FALLBACK_CATEGORIES = [
+  ['jrgb', '今日大瓜'],
+  ['aidj', 'AI短剧'],
+  ['shijiebei', '优先投放区'],
+  ['mrds', '每日大赛'],
+  ['ssdbl', '热点吃瓜'],
+  ['blqw', '猎奇吃瓜'],
+  ['hjsq', '海角社区'],
+  ['crfys', '午夜剧场'],
+  ['thjx', '探花经典'],
+  ['fljq', '福利视频'],
+  ['dmhv', '动漫天堂'],
+  ['crlz', '网黄专辑'],
+  ['bgzq', '反差爆料'],
+  ['tksm', '偷窥泄密'],
+  ['rmgb', '911独家爆料'],
+  ['xyss', '校园吃瓜'],
+  ['whbl', '网红黑料'],
+  ['zksr', 'SM专区'],
+  ['slec', '影视床戏'],
+  ['sgpjs', '水果派解说'],
+  ['rlph', '黑料排行'],
+  ['mxhl', '明星吃瓜'],
+  ['kpzj', '看片专辑'],
+  ['ntll', '男男女女']
+];
 
 function cleanText(value) {
   return String(value == null ? '' : value)
@@ -115,6 +156,37 @@ function hasMore(doc) {
   return !!(doc.selectFirst('li.next a') || doc.selectFirst('link[rel="next"]'));
 }
 
+/**
+ * Read the site's primary horizontal navigation rather than maintaining a stale copy of the
+ * category list. Dropdown items and the older sidebar menu are deliberately excluded.
+ */
+function parseCategories(doc) {
+  const out = [{ id: 'home', name: '首页', group: '首页', isHome: true }];
+  const seen = { home: true };
+  const links = doc.select('#navbar .navbar-nav.mr-auto > li.nav-item > a.nav-link');
+  for (const link of links) {
+    const href = cleanText(link.attr('href'));
+    const m = href.match(/^\/category\/([^/?#]+)\/?(?:[?#].*)?$/i);
+    if (!m) continue;
+    let id = m[1];
+    try {
+      id = decodeURIComponent(id);
+    } catch (_) {
+      // Keep the raw path segment when the site publishes a malformed escape sequence.
+    }
+    const name = cleanText(link.text());
+    if (!id || !name || seen[id]) continue;
+    seen[id] = true;
+    out.push({ id: id, name: name, group: name });
+  }
+  if (out.length > 1) return out;
+
+  for (const row of FALLBACK_CATEGORIES) {
+    out.push({ id: row[0], name: row[1], group: row[1] });
+  }
+  return out;
+}
+
 function imageUrl(node, base) {
   const raw = node.attr('data-xkrkllgl')
     || node.attr('data-original')
@@ -140,6 +212,29 @@ function imageCaption(node) {
   return '';
 }
 
+function archiveUrl(value, base) {
+  const url = absoluteUrl(value, base || SITE + '/');
+  const m = String(url).match(/^https:\/\/([^/]+)\/archives\/([^/?#]+)\/?/i);
+  if (!m) return '';
+  const host = m[1].toLowerCase();
+  // Search responses currently point at the read-only advise subdomain. Canonicalise every
+  // archive to the main site so detail()/play() stay within the declared permission host.
+  return host === 'bet.fvbxhiqw.cc' || host === 'advise.fvbxhiqw.cc'
+    ? SITE + '/archives/' + m[2] + '/'
+    : '';
+}
+
+function isAdTitle(value) {
+  return AD_TITLE.test(cleanText(value));
+}
+
+function isAdCard(card) {
+  const cls = String(card.attr('class') || '').toLowerCase();
+  if (AD_CARD_CLASS.test(cls) || card.attr('data-ad-id') || card.attr('data-creative-id')
+      || card.attr('data-ad-slot-key')) return true;
+  return !!card.selectFirst(AD_MARKER_SELECTOR);
+}
+
 /**
  * The card thumbnail is not an <img>; the theme writes it into an inline
  * loadBannerDirect('...') call. Parse that first and only then use generic image fallbacks.
@@ -157,20 +252,33 @@ function cardCover(card, base) {
 function parseItems(doc, pageUrl) {
   const items = [];
   const seen = {};
+  const seenTitles = {};
   const cards = doc.select('article[itemtype*="BlogPosting"]');
   for (const card of cards) {
-    const cls = String(card.attr('class') || '').toLowerCase();
-    if (cls.indexOf('post-list-ad') >= 0) continue;
+    if (isAdCard(card)) continue;
 
     const linkNode = card.selectFirst('a[href*="/archives/"]');
     if (!linkNode) continue;
-    const id = absoluteUrl(linkNode.attr('href'), pageUrl || SITE + '/');
+    const rel = String(linkNode.attr('rel') || '').toLowerCase();
+    if (/\b(?:sponsored|advertisement)\b/.test(rel)) continue;
+    const id = archiveUrl(linkNode.attr('href'), pageUrl || SITE + '/');
     const title = cleanText(card.selectFirst('h2.post-card-title')?.text())
       .replace(/\s*热搜\s*HOT\s*$/i, '')
       || cleanText(card.selectFirst('[itemprop="headline"]')?.text());
-    if (!id || !title || seen[id]) continue;
-    seen[id] = true;
+    const titleKey = title.toLowerCase().replace(/[\s·•,，:：\-_|/]+/g, '');
+    const cardText = cleanText(card.text());
+    if (!id || !title || isAdTitle(title) || PROMO_TEXT.test(cardText)
+        || seen[id] || seenTitles[titleKey]) continue;
 
+    const published = card.selectFirst('[itemprop="datePublished"]');
+    const date = cleanText(published?.attr('content') || published?.text()).slice(0, 10);
+    const info = cleanText(card.selectFirst('.post-card-info')?.text());
+    // Ad slots that accidentally carry BlogPosting markup normally lack both publication
+    // metadata and the site's category line. Do not promote such incomplete cards to content.
+    if (!date && !info && !/\/search\//i.test(String(pageUrl || ''))) continue;
+
+    seen[id] = true;
+    seenTitles[titleKey] = true;
     const item = { id: id, title: title };
     const cover = cardCover(card, pageUrl || SITE + '/');
     if (cover) {
@@ -179,11 +287,8 @@ function parseItems(doc, pageUrl) {
       if (imageNeedsDecrypt(cover)) item.coverTransform = IMAGE_TRANSFORM;
     }
 
-    const published = card.selectFirst('[itemprop="datePublished"]');
-    const date = cleanText(published?.attr('content') || published?.text()).slice(0, 10);
     if (date) item.remarks = date;
 
-    const info = cleanText(card.selectFirst('.post-card-info')?.text());
     const categories = info
       .split(/[•,，]/)
       .map(cleanText)
@@ -324,7 +429,70 @@ function parseBody(doc, pageUrl) {
     }
   }
 
-  return { blocks: blocks, videos: videos };
+  return { blocks: blocks, videos: videos, headingTexts: headingTexts };
+}
+
+/**
+ * Some archive cards are curated second-level list pages. They contain no player, but expose
+ * several primary `.btn-primary` links to child archive articles. Convert those into a nested
+ * list instead of pretending the parent archive is a normal detail page.
+ */
+function parseNestedArchiveList(root, pageUrl, videoCount, headingTexts) {
+  if (videoCount > 0) return null;
+  const nodes = root.select('h2, h3, p, a[href*="/archives/"]');
+  const items = [];
+  const seen = {};
+  let pendingTitle = '';
+  let pendingCover = '';
+  let pendingCaption = '';
+
+  for (const node of nodes) {
+    const cls = String(node.attr('class') || '').toLowerCase();
+    const href = node.attr('href');
+    if (href) {
+      const id = archiveUrl(href, pageUrl);
+      const rel = String(node.attr('rel') || '').toLowerCase();
+      const linkTitle = cleanText(node.text())
+        .replace(/^[-–—\s]+/, '')
+        .replace(/^\d{1,2}\s+/, '')
+        .replace(/\s*点击观看\s*$/i, '');
+      const isPrimaryButton = cls.split(/\s+/).indexOf('btn-primary') >= 0;
+      const title = isPrimaryButton ? (cleanText(pendingTitle) || linkTitle) : (linkTitle || cleanText(pendingTitle));
+      if (!id || !title || id === pageUrl || seen[id] || isAdTitle(title)
+          || /\b(?:sponsored|advertisement)\b/.test(rel)) {
+        pendingCover = '';
+        pendingCaption = '';
+        continue;
+      }
+      seen[id] = true;
+      const item = { id: id, title: title };
+      if (pendingCover) {
+        item.cover = pendingCover;
+        item.coverHeaders = mediaHeaders(pageUrl);
+        if (imageNeedsDecrypt(pendingCover)) item.coverTransform = IMAGE_TRANSFORM;
+      }
+      if (pendingCaption) item.remarks = pendingCaption;
+      items.push(item);
+      pendingCover = '';
+      pendingCaption = '';
+      continue;
+    }
+
+    const text = cleanText(node.text());
+    if (text && headingTexts[text]) pendingTitle = text;
+    const image = node.selectFirst('img[data-xkrkllgl], img[data-original], img[data-src]');
+    if (image) {
+      pendingCover = imageUrl(image, pageUrl);
+      pendingCaption = imageCaption(image);
+    }
+  }
+
+  if (items.length < 2) return null;
+  return {
+    mode: 'list',
+    items: items.slice(0, 120),
+    hasMore: false
+  };
 }
 
 function parseDetail(doc, pageUrl) {
@@ -334,6 +502,25 @@ function parseDetail(doc, pageUrl) {
 
   const body = parseBody(doc, pageUrl);
   if (!body.blocks.length) throw host.error('E_PARSE', '正文没有可展示内容');
+
+  const root = doc.selectFirst('.post-content[itemprop="articleBody"]')
+    || doc.selectFirst('.post-content');
+  const nested = root ? parseNestedArchiveList(root, pageUrl, body.videos.length, body.headingTexts) : null;
+  if (nested) {
+    const first = nested.items.find(function (item) { return item.cover; });
+    return {
+      title: title,
+      cover: first ? first.cover : '',
+      coverHeaders: mediaHeaders(pageUrl),
+      coverTransform: first && first.coverTransform ? first.coverTransform : undefined,
+      desc: cleanText(doc.selectFirst('meta[property="og:description"]')?.attr('content')),
+      mode: nested.mode,
+      items: nested.items,
+      hasMore: nested.hasMore,
+      tags: cleanText(doc.selectFirst('meta[name="keywords"]')?.attr('content'))
+        .split(',').map(cleanText).filter(Boolean).slice(0, 12)
+    };
+  }
 
   const firstImage = body.blocks.find(function (b) {
     return b.type === 'image' && b.url;
@@ -376,11 +563,12 @@ function detailUrl(value) {
 
 export default {
   async home() {
-    const loaded = await loadList(listUrl('home', 1), SITE + '/');
-    const categories = [
-      { id: 'home', name: '首页', group: '首页', isHome: true },
-      { id: 'jrgb', name: '今日大瓜', group: '今日大瓜' }
-    ];
+    const page = await requestPage(listUrl('home', 1), SITE + '/');
+    const loaded = {
+      items: parseItems(page.doc, page.url),
+      hasMore: hasMore(page.doc)
+    };
+    const categories = parseCategories(page.doc);
     if (!loaded.items.length) throw host.error('E_PARSE', '首页没有可用内容');
     return { categories: categories, items: loaded.items };
   },
