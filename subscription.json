@@ -182,6 +182,15 @@
       "manifest": "packages/com.idj.bundled.tx634.idjplugin"
     },
     {
+      "id": "com.idj.fvbxhiqw",
+      "name": "911爆料",
+      "version": "1.0.0",
+      "type": "video",
+      "adult": true,
+      "description": "911爆料：首页、今日大瓜、正文图文与多视频卡片、搜索和 HLS 播放。",
+      "manifest": "packages/911bl.idjplugin"
+    },
+    {
       "id": "com.idj.bundled.91porn",
       "name": "91Porn",
       "version": "1.0.17",
