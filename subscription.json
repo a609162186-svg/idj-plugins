@@ -443,6 +443,15 @@
       "manifest": "packages/hp-xhamster.idjplugin"
     },
     {
+      "id": "com.iduanju.video.thdh",
+      "name": "探花视频",
+      "version": "1.0.0",
+      "type": "video",
+      "adult": true,
+      "description": "探花视频（thdh.cc 系）直连播放：会员拦截页不解锁，直接从详情页主贴封面的 CDN 目录派生 m3u8 播放",
+      "manifest": "packages/thdh.idjplugin"
+    },
+    {
       "id": "com.iduanju.hp.rouvideo",
       "name": "肉视频",
       "version": "1.0.0",
