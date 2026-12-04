@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash, createCipheriv, randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import vm from 'node:vm';
 
 const bundle = JSON.parse(readFileSync(new URL('../packages/hongguo.idjplugin', import.meta.url), 'utf8'));
@@ -51,7 +52,7 @@ async function runtime({ storage = new Map(), reply = fixture, request } = {}) {
     export const review = {
       ensureDevice, registerPlayerV5, loadSavedPlayerV5, savePlayerV5,
       playerBasePairs, playerBindingHeaders, needsPlayerBindingMigration,
-      tryPreload, trySingleV5, tryTab,
+      tryPreload, trySingleV5, tryTab, tryIdentityPlay, materialize, fetchAppDirectory,
       observeSign(observer) {
         const original = signV5;
         signV5 = function (...args) {
@@ -136,7 +137,7 @@ test('all playback paths sign EGDI and send the token from the same identity', a
     device_token: 'token-two', klink_egdi: 'egdi-two' };
   await Promise.all([first, second].flatMap(id => ['tryPreload', 'trySingleV5', 'tryTab'].map(name =>
     r.api[name]('9000000000000000003', 0, id, true, [], { sawEmpty: false, netErr: 0, gotHttp: 0 }))));
-  assert.equal(r.requests.length, 14);
+  assert.equal(r.requests.length, 22);
   for (const request of r.requests) {
     const url = new URL(request.url);
     const id = url.searchParams.get('device_id') === first.device_id ? first : second;
@@ -193,4 +194,118 @@ test('failed cache migration preserves the usable identity and avoids repeated r
   await r.plugin.play({ episodeId: '9000000000000000004' });
   assert.equal(r.requests.filter(x => x.url.includes('/device_register/')).length, registrations);
   assert.ok(r.identities.every(id => id.device_id === oldIdentity.device_id));
+});
+
+test('single_v5 targets reading.snssdk.com first with 74732 profile and device_level=4', async () => {
+  const r = await runtime();
+  await r.api.trySingleV5('9000000000000000003', 0, oldIdentity, true, [], { sawEmpty: false, netErr: 0, gotHttp: 0 });
+  assert.equal(r.requests.length, 5);
+  const firstUrl = new URL(r.requests[0].url);
+  assert.equal(firstUrl.hostname, 'reading.snssdk.com');
+  assert.equal(firstUrl.pathname, '/novel/player/video_model/v1/');
+  assert.equal(firstUrl.searchParams.get('version_code'), '74732');
+  assert.equal(firstUrl.searchParams.get('version_name'), '7.4.7.32');
+  const singleBody = JSON.parse(gunzipSync(Buffer.from(r.requests[0].body, 'base64')).toString('utf8'));
+  assert.equal(singleBody.video_id, '9000000000000000003');
+  assert.equal(singleBody.biz_param.device_level, 4);
+  assert.equal(singleBody.biz_param.video_platform, 1024);
+
+  await r.api.tryPreload('9000000000000000003', 0, oldIdentity, true, [], { sawEmpty: false, netErr: 0, gotHttp: 0 });
+  const preBody = JSON.parse(gunzipSync(Buffer.from(r.requests[5].body, 'base64')).toString('utf8'));
+  assert.equal(preBody.biz_param.device_level, 4);
+});
+
+test('tryIdentityPlay prefers single_v5 1080p in one hop and upgrades degraded 720p via preload', async () => {
+  const mkModel = defs => ({
+    video_list: defs.map(([def, codec]) => ({
+      main_url: `https://media.example.test/${def}-${codec}.mp4`,
+      definition: def,
+      codec_type: codec,
+      bitrate: 1000000,
+    })),
+  });
+  const fast = await runtime({
+    request: async o => {
+      if (o.url.includes('reading.snssdk.com/novel/player/video_model/v1/')) {
+        return { status: 200, body: JSON.stringify({ code: 0, data: { video_model: JSON.stringify(mkModel([['1080p', 'bytevc1'], ['720p', 'bytevc1']])) } }) };
+      }
+      return { status: 200, body: '' };
+    },
+  });
+  const res1 = await fast.api.tryIdentityPlay('9000000000000000003', 0, oldIdentity, true, []);
+  assert.equal(res1.result.streams[0].name, '1080p');
+  assert.equal(fast.requests.length, 1);
+
+  const upgraded = await runtime({
+    request: async o => {
+      if (o.url.includes('reading.snssdk.com/novel/player/video_model/v1/')) return { status: 200, body: '' };
+      if (o.url.includes('/novel/player/video_model/v1/')) {
+        return { status: 200, body: JSON.stringify({ code: 0, data: { video_model: JSON.stringify(mkModel([['720p', 'bytevc1']])) } }) };
+      }
+      if (o.url.includes('/novel/player/multi_video_model/preload/v1')) {
+        return {
+          status: 200,
+          body: JSON.stringify({ code: 0, data: { '1004': { '9000000000000000003': { video_model: JSON.stringify(mkModel([['1080p', 'bytevc1'], ['720p', 'bytevc1']])) } } } }),
+        };
+      }
+      return { status: 200, body: '' };
+    },
+  });
+  const res2 = await upgraded.api.tryIdentityPlay('9000000000000000003', 0, oldIdentity, true, []);
+  assert.equal(res2.result.streams[0].name, '1080p');
+});
+
+test('materialize negotiates fallback_api when 1080p is bytevc2 and inline maxHeight is 720p', async () => {
+  const r = await runtime({
+    request: async o => {
+      if (o.url.includes('vas-lf-x.snssdk.com/video/fplay') && o.url.includes('codec_type=1')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            code: 0,
+            video_info: {
+              code: 0,
+              data: {
+                video_list: [
+                  { main_url: 'https://media.example.test/1080p-hevc.mp4', definition: '1080p', codec_type: 'bytevc1', bitrate: 2000000 },
+                ],
+              },
+            },
+          }),
+        };
+      }
+      return { status: 200, body: '' };
+    },
+  });
+  const out = await r.api.materialize({
+    fallback_api: 'https://vas-lf-x.snssdk.com/video/fplay?video_id=1',
+    video_list: [
+      { main_url: 'https://media.example.test/1080p-vc2.mp4', definition: '1080p', codec_type: 'bytevc2', bitrate: 2000000 },
+      { main_url: 'https://media.example.test/720p-h264.mp4', definition: '720p', codec_type: 'h264', bitrate: 1000000 },
+      { main_url: 'https://media.example.test/480p-h264.mp4', definition: '480p', codec_type: 'h264', bitrate: 500000 },
+    ],
+  }, true);
+  assert.equal(out.streams[0].name, '1080p');
+  assert.ok(r.requests.some(x => x.url.includes('vas-lf-x.snssdk.com/video/fplay')));
+});
+
+test('fetchAppDirectory falls back to reading/hl/lf hosts when sinfonlinea/b/c return empty', async () => {
+  const r = await runtime({
+    request: async o => {
+      if (o.url.includes('/device_register/')) return { status: 200, body: JSON.stringify(fixture) };
+      if (o.url.includes('api5-normal-lf.fqnovel.com/reading/bookapi/directory/all_items/v')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            code: 0,
+            data: { book_info: { book_name: '测试剧' }, item_data_list: [{ item_id: '9000000000000000010', title: '第1集' }] },
+          }),
+        };
+      }
+      if (o.url.includes('/directory/all_items/v')) return { status: 200, body: '' };
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const dir = await r.api.fetchAppDirectory('7700000000000000001');
+  assert.equal(dir?.episodes?.[0]?.id, '9000000000000000010');
 });
