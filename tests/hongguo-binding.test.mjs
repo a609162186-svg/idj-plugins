@@ -309,3 +309,178 @@ test('fetchAppDirectory falls back to reading/hl/lf hosts when sinfonlinea/b/c r
   const dir = await r.api.fetchAppDirectory('7700000000000000001');
   assert.equal(dir?.episodes?.[0]?.id, '9000000000000000010');
 });
+
+test('accountHistory enriches PC list with App progress, drops stale App-only rows, and prefers newer App tuple', async () => {
+  const r = await runtime({
+    request: async o => {
+      if (o.url.includes('/device_register/')) return { status: 200, body: JSON.stringify(fixture) };
+      if (o.url.includes('/reading/bookapi/read_progress/list/v1/')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            code: 0,
+            data: {
+              video_data: [
+                { book_id_str: '71001', item_id: '81004', vid_index: 4, current_play_time: 32000, current_total_time: 60000, read_timestamp_ms: 1700000000000 },
+                { book_id_str: '71002', item_id: '82009', vid_index: 9, current_play_time: 15000, current_total_time: 50000, read_timestamp_ms: 1700000005000 },
+                { book_id_str: '71003', item_id: '83008', vid_index: 8, current_play_time: 45000, current_total_time: 90000, read_timestamp_ms: 1700000020000 },
+              ],
+            },
+          }),
+        };
+      }
+      if (o.url.includes('/api/pc/watch-history')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            isSuccess: true,
+            data: {
+              list: [
+                {
+                  series_id: '71001',
+                  watched_episode: 4,
+                  series_detail: { series_name: '测试短剧甲', series_cover: '//img.example.test/a.jpg', episode_cnt: 80 },
+                },
+                {
+                  series_id: '71003',
+                  item_id: '83003',
+                  watched_episode: 3,
+                  current_play_position: 10000,
+                  current_total_time: 70000,
+                  read_timestamp_ms: 1700000010000,
+                  series_detail: { series_name: '测试短剧丙', series_cover: 'http://img.example.test/c.jpg', episode_cnt: 100 },
+                },
+              ],
+            },
+          }),
+        };
+      }
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const res = structuredClone(await r.plugin.accountHistory());
+  assert.equal(res.items.length, 2, 'deleted App-only 71002 must not reappear');
+  assert.deepEqual(res.items[0], {
+    seriesId: '71001',
+    title: '测试短剧甲',
+    cover: 'https://img.example.test/a.jpg',
+    episodeId: '81004',
+    episodeNumber: 4,
+    episodeCount: 80,
+    positionMs: 32000,
+    durationMs: 60000,
+    updatedAtMs: 1700000000000,
+  });
+  assert.deepEqual(res.items[1], {
+    seriesId: '71003',
+    title: '测试短剧丙',
+    cover: 'https://img.example.test/c.jpg',
+    episodeId: '83008',
+    episodeNumber: 8,
+    episodeCount: 100,
+    positionMs: 45000,
+    durationMs: 90000,
+    updatedAtMs: 1700000020000,
+  });
+});
+
+test('accountHistory does not splice old App position onto newer Web episode starting at 0ms', async () => {
+  const r = await runtime({
+    request: async o => {
+      if (o.url.includes('/device_register/')) return { status: 200, body: JSON.stringify(fixture) };
+      if (o.url.includes('/reading/bookapi/read_progress/list/v1/')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            code: 0,
+            data: {
+              video_data: [
+                { book_id_str: '72001', item_id: '92002', vid_index: 2, current_play_time: 25000, current_total_time: 55000, read_timestamp_ms: 1700000001000 },
+              ],
+            },
+          }),
+        };
+      }
+      if (o.url.includes('/api/pc/watch-history')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            data: {
+              list: [
+                {
+                  series_id: '72001',
+                  item_id: '92005',
+                  watched_episode: 5,
+                  current_play_position: 0,
+                  read_timestamp_ms: 1700000009000,
+                  series_name: '新集零进度剧',
+                  cover_url: 'https://img.example.test/z.jpg',
+                },
+              ],
+            },
+          }),
+        };
+      }
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const res = await r.plugin.accountHistory();
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0].episodeId, '92005');
+  assert.equal(res.items[0].episodeNumber, 5);
+  assert.equal(res.items[0].positionMs, 0);
+  assert.equal(res.items[0].durationMs, 0);
+});
+
+test('accountHistory falls back to App video_data metadata when Web returns business error', async () => {
+  const r = await runtime({
+    request: async o => {
+      if (o.url.includes('/device_register/')) return { status: 200, body: JSON.stringify(fixture) };
+      if (o.url.includes('/reading/bookapi/read_progress/list/v1/')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            code: 0,
+            data: {
+              video_data: [
+                {
+                  book_id_str: '73001',
+                  read_timestamp_ms: 1700000030,
+                  video_data: {
+                    series_title: '嵌套兜底剧名',
+                    series_cover: 'http://img.example.test/v.jpg',
+                    vid: '93006',
+                    vid_index: 6,
+                    episode_cnt: 65,
+                    current_play_time: 18000,
+                    duration: 48000,
+                  },
+                },
+              ],
+            },
+          }),
+        };
+      }
+      if (o.url.includes('/api/pc/watch-history')) {
+        return {
+          status: 200,
+          body: JSON.stringify({ code: 401, isSuccess: false, data: { list: [] } }),
+        };
+      }
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const res = structuredClone(await r.plugin.accountHistory());
+  assert.equal(res.items.length, 1);
+  assert.deepEqual(res.items[0], {
+    seriesId: '73001',
+    title: '嵌套兜底剧名',
+    cover: 'https://img.example.test/v.jpg',
+    episodeId: '93006',
+    episodeNumber: 6,
+    episodeCount: 65,
+    positionMs: 18000,
+    durationMs: 48000,
+    updatedAtMs: 1700000030000,
+  });
+});
