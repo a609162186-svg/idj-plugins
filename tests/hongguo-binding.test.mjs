@@ -484,3 +484,76 @@ test('accountHistory falls back to App video_data metadata when Web returns busi
     updatedAtMs: 1700000030000,
   });
 });
+
+test('accountHistory resolves episodeNumber from series_detail.vid_list and read_timestamp seconds without watched_episode', async () => {
+  const vids = Array.from({ length: 50 }, (_, i) => String(950000 + i + 1));
+  const r = await runtime({
+    request: async o => {
+      if (o.url.includes('/device_register/')) return { status: 200, body: JSON.stringify(fixture) };
+      if (o.url.includes('/reading/bookapi/read_progress/list/v1/')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            code: 0,
+            data: {
+              video_data: [
+                // App row omits vid_index, only returns item_id + play time
+                { book_id_str: '74001', item_id: vids[35], current_play_time: 18500, current_total_time: 62000, read_timestamp: 1765000800 },
+                // App row is newer (ep 47) than web row (ep 40), and omits vid_index
+                { book_id_str: '74002', item_id: vids[46], current_play_time: 21000, current_total_time: 65000, read_timestamp: 1765000900 },
+                // Clamped case
+                { book_id_str: '74003', item_id: vids[49], current_play_time: 5000, current_total_time: 60000, read_timestamp: 1765000700 },
+              ],
+            },
+          }),
+        };
+      }
+      if (o.url.includes('/api/pc/watch-history')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            isSuccess: true,
+            data: {
+              items: [
+                {
+                  series_id: '74001',
+                  item_id: vids[35],
+                  current_play_position: 18500,
+                  read_timestamp: 1765000800,
+                  series_detail: { series_id: '74001', series_name: '短剧36集', series_cover: '//img.example.test/36.jpg', episode_cnt: 80, vid_list: vids },
+                },
+                {
+                  series_id: '74002',
+                  item_id: vids[39],
+                  current_play_position: 9000,
+                  read_timestamp: 1765000500,
+                  series_detail: { series_id: '74002', series_name: '短剧47集', series_cover: 'https://img.example.test/47.jpg', episode_cnt: 80, vid_list: vids },
+                },
+                {
+                  series_id: '74003',
+                  item_id: vids[49],
+                  clamped_to_max_episode: true,
+                  watched_episode: 66,
+                  current_play_position: 5000,
+                  read_timestamp: 1765000700,
+                  series_detail: { series_id: '74003', series_name: '截断剧', series_cover: 'https://img.example.test/66.jpg', episode_cnt: 50, vid_list: vids },
+                },
+              ],
+            },
+          }),
+        };
+      }
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const res = structuredClone(await r.plugin.accountHistory());
+  assert.equal(res.items.length, 3);
+  assert.equal(res.items[0].episodeNumber, 36);
+  assert.equal(res.items[0].updatedAtMs, 1765000800000);
+  assert.equal(res.items[0].durationMs, 62000);
+  assert.equal(res.items[1].episodeNumber, 47);
+  assert.equal(res.items[1].episodeId, vids[46]);
+  assert.equal(res.items[1].updatedAtMs, 1765000900000);
+  assert.equal(res.items[2].episodeNumber, 66);
+  assert.equal(res.items[2].updatedAtMs, 1765000700000);
+});
