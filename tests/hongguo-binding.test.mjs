@@ -310,6 +310,95 @@ test('fetchAppDirectory falls back to reading/hl/lf hosts when sinfonlinea/b/c r
   assert.equal(dir?.episodes?.[0]?.id, '9000000000000000010');
 });
 
+
+test('accountHistory prefers explicit Web episode number over a truncated vid_list', async () => {
+  const vids = Array.from({ length: 20 }, (_, i) => String(960000 + i + 1));
+  const r = await runtime({
+    request: async o => {
+      if (o.url.includes('/device_register/')) return { status: 200, body: JSON.stringify(fixture) };
+      if (o.url.includes('/reading/bookapi/read_progress/list/v1/')) {
+        return { status: 200, body: JSON.stringify({ code: 0, data: { video_data: [] } }) };
+      }
+      if (o.url.includes('/api/pc/watch-history')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            isSuccess: true,
+            data: { list: [{
+              series_id: '76001',
+              item_id: vids[12],
+              watched_episode: 13,
+              read_timestamp_ms: 1700000100000,
+              series_detail: {
+                series_id: '76001',
+                series_name: '网页显式集数优先剧',
+                vid_list: vids.slice(0, 5),
+              },
+            }] },
+          }),
+        };
+      }
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const res = await r.plugin.accountHistory();
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0].episodeId, vids[12]);
+  assert.equal(res.items[0].episodeNumber, 13);
+});
+
+test('accountHistory keeps newer Web vid_list episode instead of older App explicit episode', async () => {
+  const vids = Array.from({ length: 20 }, (_, i) => String(970000 + i + 1));
+  const r = await runtime({
+    request: async o => {
+      if (o.url.includes('/device_register/')) return { status: 200, body: JSON.stringify(fixture) };
+      if (o.url.includes('/reading/bookapi/read_progress/list/v1/')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            code: 0,
+            data: {
+              video_data: [{
+                book_id_str: '76002',
+                item_id: vids[4],
+                vid_index: 5,
+                current_play_time: 12000,
+                current_total_time: 60000,
+                read_timestamp_ms: 1700000200000,
+              }],
+            },
+          }),
+        };
+      }
+      if (o.url.includes('/api/pc/watch-history')) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            isSuccess: true,
+            data: { list: [{
+              series_id: '76002',
+              item_id: vids[12],
+              current_play_position: 0,
+              read_timestamp_ms: 1700000290000,
+              series_detail: {
+                series_id: '76002',
+                series_name: '新网页记录优先剧',
+                vid_list: vids,
+              },
+            }] },
+          }),
+        };
+      }
+      return { status: 200, headers: { date: new Date().toUTCString() }, body: '' };
+    },
+  });
+  const res = await r.plugin.accountHistory();
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0].episodeId, vids[12]);
+  assert.equal(res.items[0].episodeNumber, 13);
+  assert.equal(res.items[0].positionMs, 0);
+});
+
 test('accountHistory enriches PC list with App progress, drops stale App-only rows, and prefers newer App tuple', async () => {
   const r = await runtime({
     request: async o => {
